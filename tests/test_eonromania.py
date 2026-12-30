@@ -311,6 +311,16 @@ async def test_duo_contract(hass, eon):
     assert hass.states.get(f"button.eonromania_{POWER}_trimite_index_energie_electrica")
 
 
+@pytest.mark.parametrize(
+    ("old", "current", "shown"), [(1000, 1012, "1012"), (1030, 1012, "1030"), (None, None, "unknown")]
+)
+async def test_index_is_the_newest_reading(hass, eon, old, current, shown):
+    """Un index transmis înainte de citirea distribuitorului nu o ascunde pe aceasta."""
+    eon.meters[GAS] = meter(old, current)
+    await setup(hass)
+    assert state(hass, "index_gaz") == shown
+
+
 async def test_second_meter_gets_its_own_sensor(hass, eon):
     eon.meters[GAS]["indexDetails"]["devices"].append(
         {"deviceNumber": "TEST-9", "indexes": [{"oldValue": 7}]}

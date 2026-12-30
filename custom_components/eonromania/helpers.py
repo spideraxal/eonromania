@@ -506,11 +506,11 @@ def find_device(meter_data: dict | None, device_number: str | None) -> dict | No
 
 
 def meter_value(device: dict | None) -> int | None:
-    """Indexul trimis în perioada curentă, altfel ultimul index validat."""
-    indexes = (device or {}).get("indexes") or []
-    if not indexes:
-        return None
-    for key in ("currentValue", "oldValue"):
-        if indexes[0].get(key) is not None:
-            return int(float(indexes[0][key]))
-    return None
+    """Cel mai mare dintre indexul transmis și ultimul index validat.
+
+    E·ON păstrează indexul transmis (currentValue) și după ce distribuitorul a
+    citit contorul, deci poate fi mai vechi decât cel validat (oldValue).
+    """
+    index = ((device or {}).get("indexes") or [{}])[0]
+    values = [index[key] for key in ("currentValue", "oldValue") if index.get(key) is not None]
+    return int(max(map(float, values))) if values else None
