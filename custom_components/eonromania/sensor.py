@@ -1,20 +1,20 @@
 """Platforma Sensor pentru E·ON România."""
 
-import logging
-from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from homeassistant.components.sensor import SensorEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.const import UnitOfEnergy, UnitOfVolume
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.const import UnitOfVolume, UnitOfEnergy
 from homeassistant.util import dt as dt_util
+from homeassistant.util import slugify
 
-from .const import DOMAIN, ATTRIBUTION, LICENSE_DATA_KEY
+from . import EonConfigEntry
+from .const import ATTRIBUTION, DOMAIN
 from .coordinator import EonRomaniaCoordinator
 from .helpers import (
     CONVENTION_MONTH_MAPPING,
@@ -27,320 +27,162 @@ from .helpers import (
     UTILITY_TYPE_LABEL,
     UTILITY_TYPE_SENSOR_LABEL,
     build_address_consum,
+    find_device,
     format_invoice_due_message,
     format_number_ro,
     format_ron,
     get_meter_data,
+    invoice_amount,
+    meter_value,
 )
 
-_LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 
 
-# ──────────────────────────────────────────────
-# Clasă de bază
-# ──────────────────────────────────────────────
 class EonRomaniaEntity(CoordinatorEntity[EonRomaniaCoordinator], SensorEntity):
     """Clasă de bază pentru entitățile E·ON România."""
 
     _attr_has_entity_name = False
 
-    def __init__(self, coordinator: EonRomaniaCoordinator, config_entry: ConfigEntry):
+    def __init__(self, coordinator: EonRomaniaCoordinator, config_entry: EonConfigEntry) -> None:
         """Inițializare cu coordinator și config_entry."""
         super().__init__(coordinator)
-        self._config_entry = config_entry
         self._cod_incasare = coordinator.cod_incasare
-        self._custom_entity_id: str | None = None
-
-    @property
-    def _license_valid(self) -> bool:
-        """Verifică dacă licența este validă (STAB-02).
-
-        Dacă nu e validă, senzorii returnează 'Licență necesară'.
-        """
-        mgr = self.coordinator.hass.data.get(DOMAIN, {}).get(LICENSE_DATA_KEY)
-        return mgr.is_valid if mgr else False
-
-    @property
-    def entity_id(self) -> str | None:
-        return self._custom_entity_id
-
-    @entity_id.setter
-    def entity_id(self, value: str) -> None:
-        self._custom_entity_id = value
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        return DeviceInfo(
+        self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._cod_incasare)},
             name=f"E·ON România ({self._cod_incasare})",
-            manufacturer="Ciprian Nicolae (cnecrea)",
-            model="E·ON România",
+            manufacturer="E·ON România",
             entry_type=DeviceEntryType.SERVICE,
         )
 
 
-def _is_license_valid(hass: HomeAssistant) -> bool:
-    """Verifică dacă licența este validă (real-time)."""
-    mgr = hass.data.get(DOMAIN, {}).get(LICENSE_DATA_KEY)
-    if mgr is None:
-        return False
-    return mgr.is_valid
-
-
 # ──────────────────────────────────────────────
-# async_setup_entry
+# Construirea senzorilor
 # ──────────────────────────────────────────────
-def _build_sensors_for_coordinator(
+def _meter_sensors(
     coordinator: EonRomaniaCoordinator,
-    config_entry: ConfigEntry,
-) -> list[SensorEntity]:
-    """Construiește lista de senzori pentru un singur coordinator (contract)."""
-    sensors: list[SensorEntity] = []
-    cod_incasare = coordinator.cod_incasare
+    entry: EonConfigEntry,
+    meter_data: dict,
+    subcontract: str | None = None,
+    utility_type: str | None = None,
+) -> list[EonRomaniaEntity]:
+    """Index și „Citire permisă” pentru fiecare contor.
 
-    # ── Verificare licență ──
-    # Dacă nu e validă, creează DOAR LicentaNecesaraSensor
-    if not _is_license_valid(coordinator.hass):
-        # Curăță senzorii normali orfani din Entity Registry
-        registru = er.async_get(coordinator.hass)
-        licenta_uid = f"{DOMAIN}_licenta_{cod_incasare}"
-        for entry_reg in er.async_entries_for_config_entry(
-            registru, config_entry.entry_id
-        ):
-            if (
-                entry_reg.domain == "sensor"
-                and entry_reg.unique_id != licenta_uid
-            ):
-                registru.async_remove(entry_reg.entity_id)
-                _LOGGER.debug(
-                    "[EonRomania] Senzor orfan eliminat (licență expirată): %s",
-                    entry_reg.entity_id,
-                )
-        sensors.append(LicentaNecesaraSensor(coordinator, config_entry))
+    Primul contor păstrează ID-urile fără număr; următoarele îl au în ID.
+    """
+    devices = (meter_data.get("indexDetails") or {}).get("devices") or []
+    numbers = list(dict.fromkeys(d.get("deviceNumber") for d in devices)) or [None]
+    return [
+        sensor(coordinator, entry, number, subcontract, utility_type, extra=position > 0)
+        for position, number in enumerate(numbers)
+        for sensor in (CitireIndexSensor, CitirePermisaSensor)
+    ]
+
+
+def _consumption_by_year(data: dict[str, Any]) -> dict[int, dict[int, dict[str, float]]]:
+    """Consumul facturat: {an: {lună: valori}}, fără anii goi."""
+    graphic = data.get("graphic_consumption")
+    years: dict[int, dict[int, dict[str, float]]] = {}
+    for item in (graphic.get("consumption") or []) if isinstance(graphic, dict) else []:
+        year, month = item.get("year"), item.get("month")
+        total, daily = item.get("consumptionValue"), item.get("consumptionValueDayValue")
+        if not year or not month or total is None or daily is None:
+            continue
+        years.setdefault(int(year), {})[int(month)] = {"total": total, "daily": daily}
+    return {
+        year: months
+        for year, months in years.items()
+        if any(v["total"] > 0 or v["daily"] > 0 for v in months.values())
+    }
+
+
+def _payment_date(payment: dict) -> datetime | None:
+    """Data plății sau None dacă lipsește ori e invalidă."""
+    try:
+        return datetime.fromisoformat(payment.get("paymentDate") or "")
+    except ValueError:
+        return None
+
+
+def _unit(coordinator: EonRomaniaCoordinator) -> str:
+    """Unitatea afișată în atribute."""
+    unit = coordinator.data["um"]
+    return UNIT_NORMALIZE.get(unit, unit)
+
+
+def _slug(suffix: str) -> str:
+    """Numărul contorului, în forma permisă într-un entity_id."""
+    return f"_{slugify(suffix)}" if suffix else ""
+
+
+def _history_years(data: dict[str, Any]) -> list[dict]:
+    history = data.get("meter_history")
+    return (history.get("history") or []) if isinstance(history, dict) else []
+
+
+def _build_sensors(
+    coordinator: EonRomaniaCoordinator, entry: EonConfigEntry
+) -> list[SensorEntity]:
+    """Senzorii pentru care avem date acum."""
+    data = coordinator.data
+    if not data:
+        return []
+    if coordinator.account_only:
+        return [UserDetailsSensor(coordinator, entry)]
+
+    sensors: list[SensorEntity] = [
+        ContractDetailsSensor(coordinator, entry),
+        FacturaRestantaSensor(coordinator, entry),
+        InvoiceBalanceSensor(coordinator, entry),
+        ConventieConsumSensor(coordinator, entry),
+    ]
+    if coordinator.has_prosum:
+        sensors.append(FacturaProsumSensor(coordinator, entry))
+        sensors.append(InvoiceBalanceProsumSensor(coordinator, entry))
+    if coordinator.has_rescheduling:
+        sensors.append(ReschedulingPlansSensor(coordinator, entry))
+    if years := [d.year for p in data.get("payments") or [] if (d := _payment_date(p))]:
+        sensors.append(ArhivaPlatiSensor(coordinator, entry, max(years)))
+
+    if coordinator.is_collective:
+        utilities = {
+            s.get("accountContract"): s.get("utilityType") for s in data.get("subcontracts") or []
+        }
+        for code, meter_data in data["subcontracts_meter_index"].items():
+            sensors += _meter_sensors(coordinator, entry, meter_data, code, utilities.get(code))
         return sensors
 
-    # Curăță senzorul de licență orfan (dacă exista anterior)
-    registru = er.async_get(coordinator.hass)
-    licenta_uid = f"{DOMAIN}_licenta_{cod_incasare}"
-    entitate_licenta = registru.async_get_entity_id("sensor", DOMAIN, licenta_uid)
-    if entitate_licenta is not None:
-        registru.async_remove(entitate_licenta)
-        _LOGGER.debug(
-            "[EonRomania] Entitate LicentaNecesaraSensor orfană eliminată: %s",
-            entitate_licenta,
-        )
-
-    is_collective = coordinator.is_collective
-
-    # ── 1. Senzori de bază (mereu prezenți) ──
-    sensors.append(ContractDetailsSensor(coordinator, config_entry))
-    sensors.append(FacturaRestantaSensor(coordinator, config_entry))
-    sensors.append(InvoiceBalanceSensor(coordinator, config_entry))
-
-    # Convenție consum — funcționează atât pe individuale cât și pe colective/DUO
-    sensors.append(ConventieConsumSensor(coordinator, config_entry))
-
-    # ── 2. Senzori condiționali (pe baza capabilităților detectate) ──
-    caps = coordinator.capabilities
-
-    # Prosum — doar dacă utilizatorul are prosum
-    if caps and caps.get("has_prosum"):
-        sensors.append(FacturaProsumSensor(coordinator, config_entry))
-        sensors.append(InvoiceBalanceProsumSensor(coordinator, config_entry))
-
-    # Eșalonare — doar dacă utilizatorul are planuri de eșalonare
-    if caps and caps.get("has_rescheduling"):
-        sensors.append(ReschedulingPlansSensor(coordinator, config_entry))
-
-    # ── 3. CitireIndexSensor + CitirePermisaSensor (per dispozitiv) ──
-    if not is_collective:
-        # Contract individual: un singur meter_index
-        citireindex_data = coordinator.data.get("meter_index") if coordinator.data else None
-        if citireindex_data:
-            devices = citireindex_data.get("indexDetails", {}).get("devices", [])
-            seen_devices: set[str] = set()
-
-            for device in devices:
-                device_number = device.get("deviceNumber", "unknown_device")
-                if device_number not in seen_devices:
-                    sensors.append(CitireIndexSensor(coordinator, config_entry, device_number))
-                    sensors.append(CitirePermisaSensor(coordinator, config_entry, device_number))
-                    seen_devices.add(device_number)
-                else:
-                    _LOGGER.warning("Dispozitiv duplicat ignorat (contract=%s): %s", cod_incasare, device_number)
-
-            if not devices:
-                sensors.append(CitireIndexSensor(coordinator, config_entry, device_number=None))
-                sensors.append(CitirePermisaSensor(coordinator, config_entry, device_number=None))
-    else:
-        # Contract colectiv/DUO: meter_index per subcontract
-        smi = coordinator.data.get("subcontracts_meter_index") if coordinator.data else None
-        subcontracts_list = coordinator.data.get("subcontracts") if coordinator.data else None
-        if smi and isinstance(smi, dict):
-            for sc_code, mi_data in smi.items():
-                if not isinstance(mi_data, dict):
-                    continue
-                # Determinăm utility_type din lista subcontractelor
-                utility_type = None
-                if subcontracts_list and isinstance(subcontracts_list, list):
-                    for s in subcontracts_list:
-                        if isinstance(s, dict) and s.get("accountContract") == sc_code:
-                            utility_type = s.get("utilityType")
-                            break
-                devices = mi_data.get("indexDetails", {}).get("devices", [])
-                if devices:
-                    seen_devices_duo: set[str] = set()
-                    for device in devices:
-                        device_number = device.get("deviceNumber", "unknown_device")
-                        if device_number not in seen_devices_duo:
-                            sensors.append(CitireIndexSensor(
-                                coordinator, config_entry, device_number,
-                                subcontract_code=sc_code, utility_type=utility_type,
-                            ))
-                            sensors.append(CitirePermisaSensor(
-                                coordinator, config_entry, device_number,
-                                subcontract_code=sc_code, utility_type=utility_type,
-                            ))
-                            seen_devices_duo.add(device_number)
-                else:
-                    sensors.append(CitireIndexSensor(
-                        coordinator, config_entry, device_number=None,
-                        subcontract_code=sc_code, utility_type=utility_type,
-                    ))
-                    sensors.append(CitirePermisaSensor(
-                        coordinator, config_entry, device_number=None,
-                        subcontract_code=sc_code, utility_type=utility_type,
-                    ))
-
-    # ── 4. ArhivaSensor (doar ultimul an) ──
-    # (nu se creează pentru contracte colective — endpoint-ul nu funcționează)
-    arhiva_data = coordinator.data.get("meter_history") if coordinator.data else None
-    if arhiva_data and not is_collective:
-        history_list = arhiva_data.get("history", [])
-        valid_years = [item.get("year") for item in history_list if item.get("year")]
-        if valid_years:
-            max_year = max(valid_years)
-            sensors.append(ArhivaSensor(coordinator, config_entry, max_year))
-
-    # ── 5. ArhivaPlatiSensor (doar ultimul an) ──
-    payments_list = coordinator.data.get("payments", []) if coordinator.data else []
-    if payments_list:
-        payments_by_year: dict[int, list] = defaultdict(list)
-        for payment in payments_list:
-            raw_date = payment.get("paymentDate")
-            if not raw_date:
-                continue
-            try:
-                year = int(raw_date.split("-")[0])
-                payments_by_year[year].append(payment)
-            except ValueError:
-                continue
-        if payments_by_year:
-            max_year = max(payments_by_year.keys())
-            sensors.append(ArhivaPlatiSensor(coordinator, config_entry, max_year))
-
-    # ── 6. ArhivaComparareConsumAnualGraficSensor (doar ultimul an) ──
-    # (nu se creează pentru contracte colective — endpoint-ul nu funcționează)
-    comparareanualagrafic_data = coordinator.data.get("graphic_consumption", {}) if (coordinator.data and not is_collective) else {}
-    if isinstance(comparareanualagrafic_data, dict) and "consumption" in comparareanualagrafic_data:
-        yearly_data: dict[int, dict] = defaultdict(dict)
-        for item in comparareanualagrafic_data["consumption"]:
-            year = item.get("year")
-            month = item.get("month")
-            consumption_value = item.get("consumptionValue")
-            consumption_day_value = item.get("consumptionValueDayValue")
-            if not year or not month or consumption_value is None or consumption_day_value is None:
-                continue
-            yearly_data[year][month] = {
-                "consumptionValue": consumption_value,
-                "consumptionValueDayValue": consumption_day_value,
-            }
-
-        cleaned_yearly_data = {
-            year: monthly_values
-            for year, monthly_values in yearly_data.items()
-            if any(v["consumptionValue"] > 0 or v["consumptionValueDayValue"] > 0 for v in monthly_values.values())
-        }
-        if cleaned_yearly_data:
-            max_year = max(cleaned_yearly_data.keys())
-            sensors.append(ArhivaComparareConsumAnualGraficSensor(coordinator, config_entry, max_year, cleaned_yearly_data[max_year]))
-
+    if isinstance(data.get("meter_index"), dict):
+        sensors += _meter_sensors(coordinator, entry, data["meter_index"])
+    if years := [y["year"] for y in _history_years(data) if y.get("year")]:
+        sensors.append(ArhivaSensor(coordinator, entry, max(years)))
+    if years := list(_consumption_by_year(data)):
+        sensors.append(ArhivaComparareConsumAnualGraficSensor(coordinator, entry, max(years)))
     return sensors
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    async_add_entities,
-):
-    """Configurează senzorii pentru toate contractele selectate."""
-    coordinators: dict[str, EonRomaniaCoordinator] = config_entry.runtime_data.coordinators
+    entry: EonConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Adaugă senzorii acum și pe cei care apar mai târziu (an nou, prosumator etc.)."""
 
-    _LOGGER.debug(
-        "Inițializare platforma sensor pentru %s (entry_id=%s, contracte=%s).",
-        DOMAIN, config_entry.entry_id, list(coordinators.keys()),
-    )
+    def watch(coordinator: EonRomaniaCoordinator) -> Callable[[], None]:
+        added: set[str | None] = set()
 
-    all_sensors: list[SensorEntity] = []
+        @callback
+        def add_new() -> None:
+            new = [s for s in _build_sensors(coordinator, entry) if s.unique_id not in added]
+            added.update(s.unique_id for s in new)
+            if new:
+                async_add_entities(new)
 
-    for cod_incasare, coordinator in coordinators.items():
-        if coordinator.account_only:
-            # Cont fără contracte — doar senzor date personale
-            sensors = [UserDetailsSensor(coordinator, config_entry)]
-            _LOGGER.debug(
-                "Se adaugă senzor date personale (account_only) pentru %s.", cod_incasare,
-            )
-        else:
-            sensors = _build_sensors_for_coordinator(coordinator, config_entry)
-            _LOGGER.debug(
-                "Se adaugă %s senzori pentru contractul %s.", len(sensors), cod_incasare,
-            )
-        all_sensors.extend(sensors)
+        add_new()
+        return coordinator.async_add_listener(add_new)
 
-    _LOGGER.info(
-        "Total %s senzori adăugați pentru %s (entry_id=%s).",
-        len(all_sensors), DOMAIN, config_entry.entry_id,
-    )
-
-    async_add_entities(all_sensors)
-
-
-# ══════════════════════════════════════════════
-# SENZORI NOI
-# ══════════════════════════════════════════════
-
-
-# ──────────────────────────────────────────────
-# LicentaNecesaraSensor (pentru cazul fără licență validă)
-# ──────────────────────────────────────────────
-class LicentaNecesaraSensor(EonRomaniaEntity):
-    """Senzor care afișează 'Licență necesară' când nu există licență validă."""
-
-    _attr_icon = "mdi:license"
-    _attr_translation_key = "licenta_necesara"
-
-    def __init__(self, coordinator: EonRomaniaCoordinator, config_entry: ConfigEntry):
-        """Inițializare senzor licență necesară."""
-        super().__init__(coordinator, config_entry)
-        self._attr_name = "E·ON România"
-        self._attr_unique_id = f"{DOMAIN}_licenta_{self._cod_incasare}"
-        # ID consecvent cu ceilalți senzori (înainte: sensor.e_on_romania_<cod>_e_on_romania).
-        # Entitățile deja înregistrate își păstrează ID-ul din registry.
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_licenta"
-
-    @property
-    def native_value(self):
-        """Returnează mereu 'Licență necesară'."""
-        return "Licență necesară"
-
-    @property
-    def extra_state_attributes(self):
-        """Returnează atributele de stare."""
-        return {
-            "status": "Licență necesară",
-            "info": "Integrarea necesită o licență validă pentru a funcționa.",
-            "attribution": ATTRIBUTION,
-        }
+    for coordinator in entry.runtime_data.coordinators.values():
+        entry.async_on_unload(watch(coordinator))
 
 
 # ──────────────────────────────────────────────
@@ -352,27 +194,14 @@ class UserDetailsSensor(CoordinatorEntity[EonRomaniaCoordinator], SensorEntity):
     _attr_has_entity_name = False
     _attr_icon = "mdi:account-circle"
 
-    def __init__(self, coordinator: EonRomaniaCoordinator, config_entry: ConfigEntry):
+    def __init__(self, coordinator: EonRomaniaCoordinator, config_entry: EonConfigEntry):
         super().__init__(coordinator)
         self._config_entry = config_entry
         username = config_entry.data.get("username", "unknown")
         safe_username = username.replace("@", "_").replace(".", "_")
         self._attr_name = "Date personale E·ON"
         self._attr_unique_id = f"{DOMAIN}_user_details_{safe_username}"
-        self._custom_entity_id: str | None = f"sensor.{DOMAIN}_{safe_username}_date_personale"
-
-    @property
-    def entity_id(self) -> str | None:
-        return self._custom_entity_id
-
-    @entity_id.setter
-    def entity_id(self, value: str) -> None:
-        self._custom_entity_id = value
-
-    @property
-    def _license_valid(self) -> bool:
-        mgr = self.coordinator.hass.data.get(DOMAIN, {}).get(LICENSE_DATA_KEY)
-        return mgr.is_valid if mgr else False
+        self.entity_id = f"sensor.{DOMAIN}_{safe_username}_date_personale"
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -380,15 +209,13 @@ class UserDetailsSensor(CoordinatorEntity[EonRomaniaCoordinator], SensorEntity):
         return DeviceInfo(
             identifiers={(DOMAIN, f"account_{username}")},
             name=f"E·ON România ({username})",
-            manufacturer="Ciprian Nicolae (cnecrea)",
-            model="E·ON România — Cont personal",
+            manufacturer="E·ON România",
+            model="Cont personal",
             entry_type=DeviceEntryType.SERVICE,
         )
 
     @property
     def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
         data = self.coordinator.data
         if not data:
             return None
@@ -401,8 +228,6 @@ class UserDetailsSensor(CoordinatorEntity[EonRomaniaCoordinator], SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        if not self._license_valid:
-            return {"eroare": "Licență necesară"}
         data = self.coordinator.data
         if not data:
             return None
@@ -411,8 +236,8 @@ class UserDetailsSensor(CoordinatorEntity[EonRomaniaCoordinator], SensorEntity):
             return None
 
         attrs: dict[str, Any] = {
-            "nume": user.get("firstName", ""),
-            "prenume": user.get("lastName", ""),
+            "nume": user.get("lastName", ""),
+            "prenume": user.get("firstName", ""),
             "email": user.get("email", ""),
             "telefon_mobil": user.get("mobilePhoneNumber", ""),
             "telefon_fix": user.get("fixPhoneNumber", ""),
@@ -436,30 +261,22 @@ class ContractDetailsSensor(EonRomaniaEntity):
     """Senzor pentru afișarea datelor contractului."""
 
     _attr_icon = "mdi:file-document-edit-outline"
-    _attr_translation_key = "date_contract"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Date contract"
         self._attr_unique_id = f"{DOMAIN}_date_contract_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_date_contract"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_date_contract"
 
     @property
     def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        data = self.coordinator.data.get("contract_details") if self.coordinator.data else None
+        data = self.coordinator.data.get("contract_details")
         if not data:
             return None
         return data.get("accountContract")
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        if not self.coordinator.data:
-            return {}
-
         data = self.coordinator.data.get("contract_details")
         if not isinstance(data, dict):
             return {}
@@ -574,7 +391,7 @@ class ContractDetailsSensor(EonRomaniaEntity):
             attributes["────"] = ""
             attributes["Număr subcontracte"] = len(subcontracts)
 
-            for idx, sub in enumerate(subcontracts, start=1):
+            for sub in subcontracts:
                 if not isinstance(sub, dict):
                     continue
 
@@ -703,31 +520,26 @@ class InvoiceBalanceSensor(EonRomaniaEntity):
     """Senzor pentru soldul facturii per contract."""
 
     _attr_icon = "mdi:cash"
-    _attr_translation_key = "sold_factura"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Sold factură"
         self._attr_unique_id = f"{DOMAIN}_sold_factura_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_sold_factura"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_sold_factura"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        data = self.coordinator.data.get("invoice_balance") if self.coordinator.data else None
-        if not data or not isinstance(data, dict):
+    def native_value(self) -> str | None:
+        if not self.coordinator.known("invoice_balance"):
+            return None
+        data = self.coordinator.data.get("invoice_balance")
+        if not isinstance(data, dict):
             return "Nu"
         balance = data.get("balance", data.get("total", data.get("totalBalance")))
-        if balance is not None and float(balance) > 0:
-            return "Da"
-        return "Nu"
+        return "Da" if float(balance or 0) > 0 else "Nu"
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        data = self.coordinator.data.get("invoice_balance") if self.coordinator.data else None
+        data = self.coordinator.data.get("invoice_balance")
         if not data:
             return {"attribution": ATTRIBUTION}
 
@@ -755,35 +567,28 @@ class InvoiceBalanceProsumSensor(EonRomaniaEntity):
     """Senzor pentru soldul facturii prosumator."""
 
     _attr_icon = "mdi:solar-power-variant"
-    _attr_translation_key = "sold_prosumator"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Sold prosumator"
         self._attr_unique_id = f"{DOMAIN}_sold_prosumator_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_sold_prosumator"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_sold_prosumator"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        data = self.coordinator.data.get("invoice_balance_prosum") if self.coordinator.data else None
-        if not data or not isinstance(data, dict):
-            return "Nu"
-        balance = float(data.get("balance", 0))
-        if balance > 0:
-            return "Da"
-        return "Nu"
+    def native_value(self) -> str | None:
+        if not self.coordinator.known("invoice_balance_prosum"):
+            return None
+        data = self.coordinator.data.get("invoice_balance_prosum")
+        balance = data.get("balance") if isinstance(data, dict) else 0
+        return "Da" if float(balance or 0) > 0 else "Nu"
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        data = self.coordinator.data.get("invoice_balance_prosum") if self.coordinator.data else None
+        data = self.coordinator.data.get("invoice_balance_prosum")
         if not data or not isinstance(data, dict):
             return {"attribution": ATTRIBUTION}
         attributes = {}
-        balance = float(data.get("balance", 0))
+        balance = float(data.get("balance") or 0)
         if balance > 0:
             attributes["Sold"] = f"{format_ron(balance)} lei (datorie)"
         elif balance < 0:
@@ -807,28 +612,23 @@ class ReschedulingPlansSensor(EonRomaniaEntity):
     """Senzor pentru planurile de eșalonare."""
 
     _attr_icon = "mdi:calendar-clock"
-    _attr_translation_key = "rescheduling_plans"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Planuri eșalonare"
         self._attr_unique_id = f"{DOMAIN}_rescheduling_plans_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_rescheduling_plans"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_rescheduling_plans"
 
     @property
     def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        data = self.coordinator.data.get("rescheduling_plans") if self.coordinator.data else None
+        data = self.coordinator.data.get("rescheduling_plans")
         if not data or not isinstance(data, list):
             return 0
         return len(data)
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        data = self.coordinator.data.get("rescheduling_plans") if self.coordinator.data else None
+        data = self.coordinator.data.get("rescheduling_plans")
         if not data or not isinstance(data, list):
             return {"attribution": ATTRIBUTION}
         attributes = {}
@@ -838,287 +638,164 @@ class ReschedulingPlansSensor(EonRomaniaEntity):
         return attributes
 
 
-# ══════════════════════════════════════════════
-# SENZORI EXISTENȚI (ACTUALIZAȚI)
-# ══════════════════════════════════════════════
+# ──────────────────────────────────────────────
+# CitireIndexSensor
+# ──────────────────────────────────────────────
+class _MeterSensor(EonRomaniaEntity):
+    """Senzor legat de un contor (al contractului sau al unui subcontract DUO)."""
+
+    def __init__(
+        self,
+        coordinator: EonRomaniaCoordinator,
+        config_entry: EonConfigEntry,
+        device_number: str | None,
+        subcontract_code: str | None = None,
+        utility_type: str | None = None,
+        *,
+        extra: bool = False,
+    ) -> None:
+        super().__init__(coordinator, config_entry)
+        self._device_number = device_number
+        self._subcontract_code = subcontract_code
+        self._code = subcontract_code or self._cod_incasare
+        self._utility_type = utility_type
+        # Doar al doilea contor și următoarele au numărul în ID
+        self._suffix = f"_{device_number}" if extra else ""
+
+    @property
+    def _meter_data(self) -> dict | None:
+        return get_meter_data(
+            self.coordinator.data, self._code, is_subcontract=self._subcontract_code is not None
+        )
+
+    @property
+    def _device(self) -> dict | None:
+        return find_device(self._meter_data, self._device_number)
+
+    @property
+    def _reading_period(self) -> dict:
+        return (self._meter_data or {}).get("readingPeriod") or {}
 
 
 # ──────────────────────────────────────────────
 # CitireIndexSensor
 # ──────────────────────────────────────────────
-class CitireIndexSensor(EonRomaniaEntity):
-    """Senzor pentru afișarea datelor despre indexul curent."""
+class CitireIndexSensor(_MeterSensor):
+    """Indexul contorului; poate fi folosit în panoul Energie."""
 
-    def __init__(self, coordinator, config_entry, device_number, subcontract_code=None, utility_type=None):
-        super().__init__(coordinator, config_entry)
-        self.device_number = device_number
-        self._subcontract_code = subcontract_code
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
 
-        if subcontract_code and utility_type:
-            # Mod DUO: tipul utilității vine din subcontract
-            label_info = UTILITY_TYPE_SENSOR_LABEL.get(utility_type)
-            if label_info:
-                _, name, icon, tkey = label_info
-            else:
-                name = "Index"
-                icon = "mdi:gauge"
-                tkey = "index_curent"
-            self._attr_name = name
-            self._attr_icon = icon
-            self._attr_translation_key = tkey
-            self._attr_unique_id = f"{DOMAIN}_index_curent_{subcontract_code}"
-            self._custom_entity_id = f"sensor.{DOMAIN}_{subcontract_code}_{tkey}"
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        utility = self._utility_type
+        if utility not in UTILITY_TYPE_SENSOR_LABEL:
+            utility = "02" if self.coordinator.data["um"].startswith("m") else "01"
+        _, name, icon, key = UTILITY_TYPE_SENSOR_LABEL[utility]
+        self._attr_name = name
+        self._attr_icon = icon
+        self._attr_unique_id = f"{DOMAIN}_index_curent_{self._code}{self._suffix}"
+        self.entity_id = f"sensor.{DOMAIN}_{self._code}_{key}{_slug(self._suffix)}"
+        if utility == "02":
+            self._attr_device_class = SensorDeviceClass.GAS
+            self._attr_native_unit_of_measurement = UnitOfVolume.CUBIC_METERS
         else:
-            # Mod individual: determinat din unitatea de măsură
-            um = coordinator.data.get("um", "m3") if coordinator.data else "m3"
-            is_gaz = um.lower().startswith("m")
-            self._attr_name = "Index gaz" if is_gaz else "Index energie electrică"
-            self._attr_icon = "mdi:gauge" if is_gaz else "mdi:lightning-bolt"
-            self._attr_translation_key = "index_gaz" if is_gaz else "index_energie_electrica"
-            self._attr_unique_id = f"{DOMAIN}_index_curent_{self._cod_incasare}"
-            self._custom_entity_id = (
-                f"sensor.{DOMAIN}_{self._cod_incasare}_index_gaz"
-                if is_gaz
-                else f"sensor.{DOMAIN}_{self._cod_incasare}_index_energie_electrica"
-            )
+            self._attr_device_class = SensorDeviceClass.ENERGY
+            self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
 
     @property
-    def native_unit_of_measurement(self) -> str:
-        if self._subcontract_code:
-            # DUO: determinăm din utility_type stocat la init
-            return UnitOfVolume.CUBIC_METERS if "gaz" in self._attr_name.lower() else UnitOfEnergy.KILO_WATT_HOUR
-        um = self.coordinator.data.get("um", "m3") if self.coordinator.data else "m3"
-        return UnitOfVolume.CUBIC_METERS if um.lower().startswith("m") else UnitOfEnergy.KILO_WATT_HOUR
+    def native_value(self) -> int | None:
+        return meter_value(self._device)
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return None
-        citireindex_data = get_meter_data(
-            self.coordinator.data, self._subcontract_code or self._cod_incasare,
-            is_subcontract=bool(self._subcontract_code),
-        )
-        if not citireindex_data:
-            return 0
-        devices = citireindex_data.get("indexDetails", {}).get("devices", [])
-        if not devices:
-            return 0
-        for dev in devices:
-            if dev.get("deviceNumber") == self.device_number:
-                indexes = dev.get("indexes", [])
-                if indexes:
-                    current_value = indexes[0].get("currentValue")
-                    if current_value is not None:
-                        return int(current_value)
-                    old_value = indexes[0].get("oldValue")
-                    if old_value is not None:
-                        return int(old_value)
-        return 0
+    def extra_state_attributes(self) -> dict[str, Any]:
+        device = self._device
+        if device is None:
+            return {"În curs de actualizare": ""} if self._meter_data else {}
+        first_index = (device.get("indexes") or [{}])[0]
+        reading_period = self._reading_period
+        attributes: dict[str, Any] = {}
 
-    @property
-    def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        citireindex_data = get_meter_data(
-            self.coordinator.data, self._subcontract_code or self._cod_incasare,
-            is_subcontract=bool(self._subcontract_code),
-        )
-        if not citireindex_data:
-            return {}
+        def add(label: str, value: Any) -> None:
+            if value is not None:
+                attributes[label] = ("Da" if value else "Nu") if isinstance(value, bool) else value
 
-        index_details = citireindex_data.get("indexDetails", {})
-        devices = index_details.get("devices", [])
-        reading_period = citireindex_data.get("readingPeriod", {})
-
-        if not devices:
-            return {"În curs de actualizare": ""}
-
-        for dev in devices:
-            if dev.get("deviceNumber") == self.device_number:
-                indexes = dev.get("indexes", [])
-                if not indexes:
-                    continue
-
-                first_index = indexes[0]
-                attributes = {}
-
-                if dev.get("deviceNumber") is not None:
-                    attributes["Numărul dispozitivului"] = dev.get("deviceNumber")
-                if first_index.get("ablbelnr") is not None:
-                    attributes["Numărul ID intern citire contor"] = first_index.get("ablbelnr")
-                if reading_period.get("startDate") is not None:
-                    attributes["Data de începere a următoarei citiri"] = reading_period.get("startDate")
-                if reading_period.get("endDate") is not None:
-                    attributes["Data de final a citirii"] = reading_period.get("endDate")
-                if reading_period.get("allowedReading") is not None:
-                    attributes["Autorizat să citească contorul"] = "Da" if reading_period.get("allowedReading") else "Nu"
-                if reading_period.get("allowChange") is not None:
-                    attributes["Permite modificarea citirii"] = "Da" if reading_period.get("allowChange") else "Nu"
-                if reading_period.get("smartDevice") is not None:
-                    attributes["Dispozitiv inteligent"] = "Da" if reading_period.get("smartDevice") else "Nu"
-
-                crt_reading_type = reading_period.get("currentReadingType")
-                if crt_reading_type is not None:
-                    reading_type_labels = {"01": "Citire distribuitor", "02": "Autocitire", "03": "Estimare"}
-                    attributes["Tipul citirii curente"] = reading_type_labels.get(crt_reading_type, "Necunoscut")
-
-                if first_index.get("minValue") is not None:
-                    attributes["Citire anterioară"] = first_index.get("minValue")
-                if first_index.get("oldValue") is not None:
-                    attributes["Ultima citire validată"] = first_index.get("oldValue")
-                if first_index.get("currentValue") is not None:
-                    attributes["Index propus pentru facturare"] = first_index.get("currentValue")
-                if first_index.get("sentAt") is not None:
-                    attributes["Trimis la"] = first_index.get("sentAt")
-                if first_index.get("canBeChangedTill") is not None:
-                    attributes["Poate fi modificat până la"] = first_index.get("canBeChangedTill")
-
-                attributes["attribution"] = ATTRIBUTION
-                return attributes
-
-        return {}
+        add("Numărul dispozitivului", device.get("deviceNumber"))
+        add("Numărul ID intern citire contor", first_index.get("ablbelnr"))
+        add("Data de începere a următoarei citiri", reading_period.get("startDate"))
+        add("Data de final a citirii", reading_period.get("endDate"))
+        add("Autorizat să citească contorul", reading_period.get("allowedReading"))
+        add("Permite modificarea citirii", reading_period.get("allowChange"))
+        add("Dispozitiv inteligent", reading_period.get("smartDevice"))
+        if (reading_type := reading_period.get("currentReadingType")) is not None:
+            labels = {"01": "Citire distribuitor", "02": "Autocitire", "03": "Estimare"}
+            attributes["Tipul citirii curente"] = labels.get(reading_type, "Necunoscut")
+        add("Citire anterioară", first_index.get("minValue"))
+        add("Ultima citire validată", first_index.get("oldValue"))
+        add("Index propus pentru facturare", first_index.get("currentValue"))
+        add("Trimis la", first_index.get("sentAt"))
+        add("Poate fi modificat până la", first_index.get("canBeChangedTill"))
+        attributes["attribution"] = ATTRIBUTION
+        return attributes
 
 
 # ──────────────────────────────────────────────
 # CitirePermisaSensor
 # ──────────────────────────────────────────────
-class CitirePermisaSensor(EonRomaniaEntity):
-    """Senzor pentru verificarea permisiunii de citire a indexului."""
+class CitirePermisaSensor(_MeterSensor):
+    """Spune dacă indexul poate fi transmis acum."""
 
-    _attr_translation_key = "citire_permisa"
-
-    def __init__(self, coordinator, config_entry, device_number, subcontract_code=None, utility_type=None):
-        super().__init__(coordinator, config_entry)
-        self.device_number = device_number
-        self._subcontract_code = subcontract_code
-
-        if subcontract_code and utility_type:
-            # Mod DUO
-            ut_labels = {"01": "electricitate", "02": "gaz"}
-            ut_label = ut_labels.get(utility_type, "")
-            suffix = f" {ut_label}" if ut_label else ""
-            self._attr_name = f"Citire permisă{suffix}"
-            self._attr_unique_id = f"{DOMAIN}_citire_permisa_{subcontract_code}"
-            self._custom_entity_id = f"sensor.{DOMAIN}_{subcontract_code}_citire_permisa"
-        else:
-            self._attr_name = "Citire permisă"
-            self._attr_unique_id = f"{DOMAIN}_citire_permisa_{self._cod_incasare}"
-            self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_citire_permisa"
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        label = {"01": " electricitate", "02": " gaz"}.get(self._utility_type or "", "")
+        self._attr_name = f"Citire permisă{label}"
+        self._attr_unique_id = f"{DOMAIN}_citire_permisa_{self._code}{self._suffix}"
+        self.entity_id = f"sensor.{DOMAIN}_{self._code}_citire_permisa{_slug(self._suffix)}"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        citireindex_data = get_meter_data(
-            self.coordinator.data, self._subcontract_code or self._cod_incasare,
-            is_subcontract=bool(self._subcontract_code),
-        )
-        if not citireindex_data:
-            return "Nu"
-
-        reading_period = citireindex_data.get("readingPeriod", {})
-
-        # 1. Cel mai fiabil indicator: inPeriod (setat de API)
-        in_period = reading_period.get("inPeriod")
-        if in_period is not None:
-            return "Da" if in_period else "Nu"
-
-        # 2. Fallback: allowedReading
-        allowed = reading_period.get("allowedReading")
-        if allowed is not None:
-            return "Da" if allowed else "Nu"
-
-        # 3. Fallback final: verificare manuală pe date
-        start_date_str = reading_period.get("startDate")
-        end_date_str = reading_period.get("endDate")
-
-        # Fallback: verificare manuală pe endDate din readingPeriod
-        try:
-            today = dt_util.now().replace(tzinfo=None)
-            start_date = datetime.strptime(start_date_str, "%Y-%m-%d") if start_date_str else None
-            # Limita superioară: endDate din readingPeriod (nu canBeChangedTill care e limita de modificare)
-            upper_str = end_date_str
-            upper_date = None
-            if upper_str:
-                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-                    try:
-                        upper_date = datetime.strptime(upper_str, fmt)
-                        break
-                    except ValueError:
-                        continue
-
-            if start_date and upper_date:
-                if start_date <= today <= upper_date:
-                    return "Da"
-                return "Nu"
-            if start_date and today >= start_date:
-                return "Da"
-            return "Nu"
-        except Exception as e:
-            _LOGGER.exception(
-                "Eroare la determinarea stării CitirePermisa (contract=%s): %s",
-                self._subcontract_code or self._cod_incasare, e,
-            )
-            return "Eroare"
+    def native_value(self) -> str | None:
+        if self._meter_data is None:
+            return None
+        period = self._reading_period
+        # E·ON spune direct dacă suntem în perioadă; altfel comparăm datele
+        for key in ("inPeriod", "allowedReading"):
+            if period.get(key) is not None:
+                return "Da" if period[key] else "Nu"
+        start = dt_util.parse_date((period.get("startDate") or "")[:10])
+        end = dt_util.parse_date((period.get("endDate") or "")[:10])
+        today = dt_util.now().date()
+        return "Da" if start and start <= today and (end is None or today <= end) else "Nu"
 
     @property
-    def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        citireindex_data = get_meter_data(
-            self.coordinator.data, self._subcontract_code or self._cod_incasare,
-            is_subcontract=bool(self._subcontract_code),
-        )
-        if not citireindex_data:
-            return {}
-
-        reading_period = citireindex_data.get("readingPeriod", {})
-        index_details = citireindex_data.get("indexDetails", {})
-        devices = index_details.get("devices", [])
-
-        if not devices:
-            return {"În curs de actualizare": ""}
-
-        for dev in devices:
-            if dev.get("deviceNumber") == self.device_number:
-                indexes = dev.get("indexes", [{}])[0]
-                can_be_changed_till = indexes.get("canBeChangedTill")
-                end_date = reading_period.get("endDate")
-                start_date = reading_period.get("startDate")
-
-                # endDate = limita de trimitere index; canBeChangedTill = limita de modificare index trimis
-                deadline = f"{end_date} 23:59:59" if end_date else None
-
-                attributes = {}
-                attributes["ID intern citire contor (SAP)"] = indexes.get("ablbelnr", "Necunoscut")
-                attributes["Indexul poate fi trimis până la"] = deadline or "Perioada nu a fost stabilită"
-
-                if can_be_changed_till:
-                    attributes["Indexul poate fi modificat până la"] = can_be_changed_till
-
-                if start_date and end_date:
-                    attributes["Perioadă transmitere index"] = f"{start_date} — {end_date}"
-
-                in_period = reading_period.get("inPeriod")
-                if in_period is not None:
-                    attributes["În perioadă de citire"] = "Da" if in_period else "Nu"
-
-                allowed = reading_period.get("allowedReading")
-                if allowed is not None:
-                    attributes["Citire autorizată"] = "Da" if allowed else "Nu"
-
-                attributes["Cod încasare"] = self._subcontract_code or self._cod_incasare
-                return attributes
-        return {}
+    def extra_state_attributes(self) -> dict[str, Any]:
+        device = self._device
+        if device is None:
+            return {"În curs de actualizare": ""} if self._meter_data else {}
+        index = (device.get("indexes") or [{}])[0]
+        period = self._reading_period
+        start, end = period.get("startDate"), period.get("endDate")
+        attributes: dict[str, Any] = {
+            "ID intern citire contor (SAP)": index.get("ablbelnr") or "Necunoscut",
+            "Indexul poate fi trimis până la": (
+                f"{end} 23:59:59" if end else "Perioada nu a fost stabilită"
+            ),
+        }
+        if index.get("canBeChangedTill"):
+            attributes["Indexul poate fi modificat până la"] = index["canBeChangedTill"]
+        if start and end:
+            attributes["Perioadă transmitere index"] = f"{start} — {end}"
+        if period.get("inPeriod") is not None:
+            attributes["În perioadă de citire"] = "Da" if period["inPeriod"] else "Nu"
+        if period.get("allowedReading") is not None:
+            attributes["Citire autorizată"] = "Da" if period["allowedReading"] else "Nu"
+        attributes["Cod încasare"] = self._code
+        return attributes
 
     @property
-    def icon(self):
-        value = self.native_value
-        if value == "Da":
-            return "mdi:clock-check-outline"
-        if value == "Nu":
-            return "mdi:clock-alert-outline"
-        return "mdi:cog-stop-outline"
+    def icon(self) -> str:
+        return {
+            "Da": "mdi:clock-check-outline",
+            "Nu": "mdi:clock-alert-outline",
+        }.get(self.native_value or "", "mdi:cog-stop-outline")
 
 
 # ──────────────────────────────────────────────
@@ -1128,28 +805,25 @@ class FacturaRestantaSensor(EonRomaniaEntity):
     """Senzor pentru afișarea soldului restant al facturilor."""
 
     _attr_icon = "mdi:invoice-text-arrow-left"
-    _attr_translation_key = "factura_restanta"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Factură restantă"
         self._attr_unique_id = f"{DOMAIN}_factura_restanta_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_factura_restanta"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_factura_restanta"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        data = self.coordinator.data.get("invoices_unpaid") if self.coordinator.data else None
-        if not data or not isinstance(data, list):
-            return "Nu"
-        return "Da" if any(item.get("issuedValue", 0) > 0 for item in data) else "Nu"
+    def native_value(self) -> str | None:
+        if not self.coordinator.known("invoices_unpaid"):
+            return None
+        invoices = self.coordinator.data.get("invoices_unpaid") or []
+        return "Da" if any(invoice_amount(i) > 0 for i in invoices) else "Nu"
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        data = self.coordinator.data.get("invoices_unpaid") if self.coordinator.data else None
+        data = self.coordinator.data.get("invoices_unpaid")
+        if not self.coordinator.known("invoices_unpaid"):
+            return {"attribution": ATTRIBUTION}
         if not data or not isinstance(data, list):
             return {
                 "Total neachitat": "0,00 lei",
@@ -1161,18 +835,16 @@ class FacturaRestantaSensor(EonRomaniaEntity):
         total_sold = 0.0
 
         for idx, item in enumerate(data, start=1):
-            issued_value = float(item.get("issuedValue", 0))
-            balance_value = float(item.get("balanceValue", 0))
-            display_value = issued_value if issued_value == balance_value else balance_value
+            display_value = invoice_amount(item)
 
             if display_value > 0:
                 total_sold += display_value
-                raw_date = item.get("maturityDate", "Necunoscut")
+                raw_date = item.get("maturityDate") or "Necunoscut"
                 try:
                     msg = format_invoice_due_message(display_value, raw_date)
                     attributes[f"Factură {idx}"] = msg
                 except ValueError:
-                    attributes[f"Factură {idx}"] = "Data scadenței necunoscută"
+                    attributes[f"Factură {idx}"] = f"{format_ron(display_value)} lei"
 
         attributes["Total neachitat"] = f"{format_ron(total_sold)} lei" if total_sold > 0 else "0,00 lei"
         attributes["attribution"] = ATTRIBUTION
@@ -1186,32 +858,24 @@ class FacturaProsumSensor(EonRomaniaEntity):
     """Senzor pentru afișarea soldului restant al facturilor de prosumator."""
 
     _attr_icon = "mdi:invoice-text-arrow-left"
-    _attr_translation_key = "factura_prosumator"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Factură restantă prosumator"
         self._attr_unique_id = f"{DOMAIN}_factura_prosumator_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_factura_prosumator"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_factura_prosumator"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        data = self.coordinator.data.get("invoices_prosum") if self.coordinator.data else None
-        if not data or not isinstance(data, list):
-            balance_data = self.coordinator.data.get("invoice_balance_prosum") if self.coordinator.data else None
-            if balance_data and isinstance(balance_data, dict):
-                balance = float(balance_data.get("balance", 0))
-                return "Da" if balance > 0 else "Nu"
-            return "Nu"
-        return "Da" if any(float(item.get("issuedValue", 0)) > 0 for item in data) else "Nu"
+    def native_value(self) -> str:
+        if invoices := self.coordinator.data.get("invoices_prosum"):
+            return "Da" if any(invoice_amount(i) > 0 for i in invoices) else "Nu"
+        balance = self.coordinator.data.get("invoice_balance_prosum")
+        amount = balance.get("balance") if isinstance(balance, dict) else 0
+        return "Da" if float(amount or 0) > 0 else "Nu"
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        data = self.coordinator.data.get("invoices_prosum") if self.coordinator.data else None
+        data = self.coordinator.data.get("invoices_prosum")
         if not data or not isinstance(data, list):
             return {
                 "Total neachitat": "0,00 lei",
@@ -1224,12 +888,10 @@ class FacturaProsumSensor(EonRomaniaEntity):
         total_credit = 0.0
 
         for idx, item in enumerate(data, start=1):
-            issued_value = float(item.get("issuedValue", 0))
-            balance_value = float(item.get("balanceValue", 0))
-            display_value = issued_value if issued_value == balance_value else balance_value
-            raw_date = item.get("maturityDate", "Necunoscut")
+            display_value = invoice_amount(item)
+            raw_date = item.get("maturityDate") or "Necunoscut"
             invoice_number = item.get("invoiceNumber", "N/A")
-            invoice_type = item.get("type", "Necunoscut")
+            invoice_type = item.get("type") or "factură"
 
             try:
                 if display_value > 0:
@@ -1264,59 +926,35 @@ class ConventieConsumSensor(EonRomaniaEntity):
     """Senzor pentru afișarea datelor de convenție."""
 
     _attr_icon = "mdi:chart-bar"
-    _attr_translation_key = "conventie_consum"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
         self._attr_name = "Convenție consum"
         self._attr_unique_id = f"{DOMAIN}_conventie_consum_{self._cod_incasare}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_conventie_consum"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_conventie_consum"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        is_collective = self.coordinator.data.get("is_collective", False) if self.coordinator.data else False
+    def native_value(self) -> str | None:
+        data = self.coordinator.data
+        if self.coordinator.is_collective:
+            conventions = list(data["subcontracts_conventions"].values())
+            if not conventions:
+                return None if self.coordinator.failed else "Nu"
+        elif self.coordinator.known("consumption_convention"):
+            conventions = [data.get("consumption_convention")]
+        else:
+            return None
+        return "Da" if any(self._has_values(c) for c in conventions) else "Nu"
 
-        if is_collective:
-            return self._native_value_collective()
-        return self._native_value_individual()
-
-    def _native_value_individual(self):
-        data = self.coordinator.data.get("consumption_convention") if self.coordinator.data else None
-        if not data or not isinstance(data, list) or len(data) == 0:
-            return "Nu"
-        convention_line = data[0].get("conventionLine", {})
-        months_with_values = sum(
-            1 for key in convention_line
-            if key.startswith("valueMonth") and convention_line.get(key, 0) > 0
-        )
-        return "Da" if months_with_values > 0 else "Nu"
-
-    def _native_value_collective(self):
-        conventions = self.coordinator.data.get("subcontracts_conventions") if self.coordinator.data else None
-        if not conventions or not isinstance(conventions, dict):
-            return "Nu"
-        # "Da" dacă cel puțin un subcontract are convenție cu valori > 0
-        for conv_data in conventions.values():
-            if not isinstance(conv_data, list) or not conv_data:
-                continue
-            convention_line = conv_data[0].get("conventionLine", {})
-            if any(
-                convention_line.get(key, 0) > 0
-                for key in convention_line
-                if key.startswith("valueMonth")
-            ):
-                return "Da"
-        return "Nu"
+    @staticmethod
+    def _has_values(convention: Any) -> bool:
+        if not convention or not isinstance(convention, list):
+            return False
+        line = convention[0].get("conventionLine") or {}
+        return any((line.get(key) or 0) > 0 for key in CONVENTION_MONTH_MAPPING)
 
     @property
     def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        if not self.coordinator.data:
-            return {}
-
         is_collective = self.coordinator.data.get("is_collective", False)
 
         if is_collective:
@@ -1324,11 +962,11 @@ class ConventieConsumSensor(EonRomaniaEntity):
         return self._attributes_individual()
 
     def _attributes_individual(self):
-        data = self.coordinator.data.get("consumption_convention") if self.coordinator.data else None
+        data = self.coordinator.data.get("consumption_convention")
         if not data or not isinstance(data, list) or len(data) == 0:
             return {}
         convention_line = data[0].get("conventionLine", {})
-        um = self.coordinator.data.get("um", "m3") if self.coordinator.data else "m3"
+        um = self.coordinator.data.get("um", "m3")
         is_gaz = um.lower().startswith("m")
         unit = "m³" if is_gaz else "kWh"
         attributes = {
@@ -1400,60 +1038,48 @@ class ArhivaSensor(EonRomaniaEntity):
     def __init__(self, coordinator, config_entry, year):
         super().__init__(coordinator, config_entry)
         self.year = year
-        um = coordinator.data.get("um", "m3") if coordinator.data else "m3"
+        um = coordinator.data.get("um", "m3")
         is_gaz = um.lower().startswith("m")
         self._attr_name = f"{year} → Arhivă index gaz" if is_gaz else f"{year} → Arhivă index energie electrică"
         self._attr_icon = "mdi:clipboard-text-clock" if is_gaz else "mdi:clipboard-text-clock-outline"
-        self._attr_translation_key = "arhiva_index_gaz" if is_gaz else "arhiva_index_energie_electrica"
         self._attr_unique_id = f"{DOMAIN}_arhiva_index_{self._cod_incasare}_{year}"
-        self._custom_entity_id = (
+        self.entity_id = (
             f"sensor.{DOMAIN}_{self._cod_incasare}_arhiva_index_gaz_{year}"
             if is_gaz
             else f"sensor.{DOMAIN}_{self._cod_incasare}_arhiva_index_energie_electrica_{year}"
         )
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        arhiva_data = self.coordinator.data.get("meter_history", {}) if self.coordinator.data else {}
-        history_list = arhiva_data.get("history", [])
-        year_data = next((y for y in history_list if y.get("year") == self.year), None)
-        if not year_data:
-            return None
-        meters = year_data.get("meters", [])
-        if not meters:
-            return 0
-        indexes = meters[0].get("indexes", [])
-        if not indexes:
-            return 0
-        readings = indexes[0].get("readings", [])
-        return len(readings)
+    def native_value(self) -> int | None:
+        year = self._year_data()
+        return None if year is None else len(self._readings(year))
+
+    def _year_data(self) -> dict | None:
+        return next(
+            (y for y in _history_years(self.coordinator.data) if y.get("year") == self.year), None
+        )
+
+    @staticmethod
+    def _readings(year: dict) -> list[dict]:
+        return [
+            reading
+            for meter in year.get("meters") or []
+            for index in meter.get("indexes") or []
+            for reading in index.get("readings") or []
+        ]
 
     @property
-    def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        arhiva_data = self.coordinator.data.get("meter_history", {}) if self.coordinator.data else {}
-        history_list = arhiva_data.get("history", [])
-        year_data = next((y for y in history_list if y.get("year") == self.year), None)
-        if not year_data:
+    def extra_state_attributes(self) -> dict[str, Any]:
+        year = self._year_data()
+        if year is None:
             return {}
-        unit = self.coordinator.data.get("um", "m3") if self.coordinator.data else "m3"
-        attributes = {}
-        readings_list = []
-        for meter in year_data.get("meters", []):
-            for index in meter.get("indexes", []):
-                for reading in index.get("readings", []):
-                    month_num = reading.get("month")
-                    month_name = MONTHS_NUM_RO.get(month_num, "Necunoscut")
-                    value = int(reading.get("value", 0))
-                    reading_type_code = reading.get("readingType", "99")
-                    reading_type_str = READING_TYPE_MAP.get(reading_type_code, "Necunoscut")
-                    readings_list.append((month_num, reading_type_str, month_name, value))
-        readings_list.sort(key=lambda r: r[0])
-        for _, reading_type_str, month_name, value in readings_list:
-            attributes[f"Index ({reading_type_str}) {month_name}"] = f"{value} {unit}"
+        unit = _unit(self.coordinator)
+        attributes: dict[str, Any] = {}
+        for reading in sorted(self._readings(year), key=lambda r: int(r.get("month") or 0)):
+            month = MONTHS_NUM_RO.get(int(reading.get("month") or 0), "necunoscut")
+            kind = READING_TYPE_MAP.get(reading.get("readingType"), "necunoscut")
+            value = int(float(reading.get("value") or 0))
+            attributes[f"Index ({kind}) {month}"] = f"{value} {unit}"
         attributes["attribution"] = ATTRIBUTION
         return attributes
 
@@ -1465,51 +1091,38 @@ class ArhivaPlatiSensor(EonRomaniaEntity):
     """Senzor pentru afișarea istoricului plăților (grupat pe ani)."""
 
     _attr_icon = "mdi:cash-register"
-    _attr_translation_key = "arhiva_plati"
 
     def __init__(self, coordinator, config_entry, year):
         super().__init__(coordinator, config_entry)
         self.year = year
         self._attr_name = f"{year} → Arhivă plăți"
         self._attr_unique_id = f"{DOMAIN}_arhiva_plati_{self._cod_incasare}_{year}"
-        self._custom_entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_arhiva_plati_{year}"
+        self.entity_id = f"sensor.{DOMAIN}_{self._cod_incasare}_arhiva_plati_{year}"
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return "Licență necesară"
-        return len(self._payments_for_year())
+    def native_value(self) -> int:
+        return len(self._payments())
 
     @property
-    def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        attributes = {}
-        payments_list = sorted(
-            self._payments_for_year(),
-            key=lambda p: int(p["paymentDate"][5:7]),
-        )
-        total_value = sum(p.get("value", 0) for p in payments_list)
-        for idx, payment in enumerate(payments_list, start=1):
-            raw_date = payment.get("paymentDate", "N/A")
-            payment_value = payment.get("value", 0)
-            if raw_date != "N/A":
-                try:
-                    parsed_date = datetime.strptime(raw_date, "%Y-%m-%dT%H:%M:%S")
-                    month_name = MONTHS_NUM_RO.get(parsed_date.month, "necunoscut")
-                except ValueError:
-                    month_name = "necunoscut"
-            else:
-                month_name = "necunoscut"
-            attributes[f"Plată {idx} factură luna {month_name}"] = f"{format_ron(payment_value)} lei"
-        attributes["Plăți efectuate"] = len(payments_list)
-        attributes["Sumă totală"] = f"{format_ron(total_value)} lei"
+    def extra_state_attributes(self) -> dict[str, Any]:
+        payments = self._payments()
+        attributes: dict[str, Any] = {
+            f"Plată {index} factură luna {MONTHS_NUM_RO[date.month]}": f"{format_ron(value)} lei"
+            for index, (date, value) in enumerate(payments, start=1)
+        }
+        attributes["Plăți efectuate"] = len(payments)
+        attributes["Sumă totală"] = f"{format_ron(sum(value for _, value in payments))} lei"
         attributes["attribution"] = ATTRIBUTION
         return attributes
 
-    def _payments_for_year(self) -> list:
-        all_payments = self.coordinator.data.get("payments", []) if self.coordinator.data else []
-        return [p for p in all_payments if p.get("paymentDate", "").startswith(str(self.year))]
+    def _payments(self) -> list[tuple[datetime, float]]:
+        """Plățile anului, în ordine cronologică."""
+        found = [
+            (date, float(payment.get("value") or 0))
+            for payment in self.coordinator.data.get("payments") or []
+            if (date := _payment_date(payment)) and date.year == self.year
+        ]
+        return sorted(found, key=lambda item: item[0].replace(tzinfo=None))
 
 
 
@@ -1519,50 +1132,42 @@ class ArhivaPlatiSensor(EonRomaniaEntity):
 class ArhivaComparareConsumAnualGraficSensor(EonRomaniaEntity):
     """Senzor pentru afișarea datelor istorice ale consumului."""
 
-    def __init__(self, coordinator, config_entry, year, monthly_values):
+    def __init__(self, coordinator, config_entry, year):
         super().__init__(coordinator, config_entry)
         self._year = year
-        self._monthly_values = monthly_values
-        um = coordinator.data.get("um", "m3") if coordinator.data else "m3"
+        um = coordinator.data.get("um", "m3")
         is_gaz = um.lower().startswith("m")
         self._attr_name = f"{year} → Arhivă consum gaz" if is_gaz else f"{year} → Arhivă consum energie electrică"
         self._attr_icon = "mdi:chart-bar" if is_gaz else "mdi:lightning-bolt"
-        self._attr_translation_key = "arhiva_consum_gaz" if is_gaz else "arhiva_consum_energie_electrica"
         self._attr_unique_id = f"{DOMAIN}_arhiva_consum_{self._cod_incasare}_{year}"
-        self._custom_entity_id = (
+        self.entity_id = (
             f"sensor.{DOMAIN}_{self._cod_incasare}_arhiva_consum_gaz_{year}"
             if is_gaz
             else f"sensor.{DOMAIN}_{self._cod_incasare}_arhiva_consum_energie_electrica_{year}"
         )
 
     @property
-    def native_value(self):
-        if not self._license_valid:
-            return None
-        total = sum(v["consumptionValue"] for v in self._monthly_values.values())
-        return round(total, 2)
+    def _months(self) -> dict[int, dict[str, float]]:
+        months = _consumption_by_year(self.coordinator.data).get(self._year) or {}
+        return dict(sorted(months.items()))
 
     @property
-    def native_unit_of_measurement(self):
-        return None
+    def native_value(self) -> float | None:
+        months = self._months
+        return round(sum(v["total"] for v in months.values()), 2) if months else None
 
     @property
-    def extra_state_attributes(self):
-        if not self._license_valid:
-            return {"licență": "necesară"}
-        unit = self.coordinator.data.get("um", "m3") if self.coordinator.data else "m3"
-        attributes = {"attribution": ATTRIBUTION}
-        attributes.update(
-            {
-                f"Consum lunar {MONTHS_NUM_RO.get(int(month), 'necunoscut')}": f"{format_number_ro(value['consumptionValue'])} {unit}"
-                for month, value in sorted(self._monthly_values.items(), key=lambda item: int(item[0]))
-            }
-        )
+    def extra_state_attributes(self) -> dict[str, Any]:
+        unit = _unit(self.coordinator)
+        months = self._months
+        attributes: dict[str, Any] = {"attribution": ATTRIBUTION}
+        for month, value in months.items():
+            attributes[f"Consum lunar {MONTHS_NUM_RO[month]}"] = (
+                f"{format_number_ro(value['total'])} {unit}"
+            )
         attributes["────"] = ""
-        attributes.update(
-            {
-                f"Consum mediu zilnic în {MONTHS_NUM_RO.get(int(month), 'necunoscut')}": f"{format_number_ro(value['consumptionValueDayValue'])} {unit}"
-                for month, value in sorted(self._monthly_values.items(), key=lambda item: int(item[0]))
-            }
-        )
+        for month, value in months.items():
+            attributes[f"Consum mediu zilnic în {MONTHS_NUM_RO[month]}"] = (
+                f"{format_number_ro(value['daily'])} {unit}"
+            )
         return attributes

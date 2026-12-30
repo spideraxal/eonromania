@@ -1,7 +1,5 @@
 {
-  "title": "E·ON România",
   "config": {
-    "flow_title": "E·ON România",
     "step": {
       "user": {
         "title": "Connect to E·ON Myline account",
@@ -44,52 +42,25 @@
     },
     "error": {
       "auth_failed": "Authentication failed. Please check your email and password.",
-      "no_data": "Authentication was successful, but no contracts were found for this account.",
       "no_contract_selected": "Please select at least one contract to continue.",
       "mfa_failed": "The verification code is incorrect or has expired. Please try again.",
-      "mfa_invalid_code": "Please enter the verification code.",
-      "mfa_resend_failed": "Failed to resend the verification code. Please try again."
+      "mfa_resend_failed": "Failed to resend the verification code. Please try again.",
+      "cannot_connect": "E·ON is not responding or refused the request. Try again later; see the log for details."
     },
     "abort": {
       "already_configured": "This E·ON account is already configured.",
       "reauth_successful": "Re-authentication successful."
     }
   },
-  "issues": {
-    "trial_expired": {
-      "title": "Trial expired — E.ON România",
-      "description": "The free trial period has ended.\n\nSensors are disabled until a license is obtained.\n\n[Get a license now]({learn_more_url})"
-    },
-    "license_expired": {
-      "title": "License expired — E.ON România",
-      "description": "The license for this integration has expired.\n\nSensors are disabled until the license is renewed.\n\n[Renew license]({learn_more_url})"
-    }
-  },
   "options": {
-    "flow_title": "E·ON România settings",
     "step": {
       "init": {
-        "title": "E·ON România Settings",
-        "description": "Select the category to manage",
-        "menu_options": {
-          "settings": "Account Settings",
-          "licenta": "License"
-        }
-      },
-      "settings": {
         "title": "Account settings",
         "description": "Update your credentials and refresh interval. After saving, you will be able to reselect contracts.",
         "data": {
           "username": "Email address",
           "password": "Password",
           "update_interval": "Update interval (seconds)"
-        }
-      },
-      "licenta": {
-        "title": "E·ON România License",
-        "description": "{license_status}\n\nEnter your license key to activate or renew the integration.",
-        "data": {
-          "license_key": "License Key"
         }
       },
       "mfa_method": {
@@ -117,19 +88,11 @@
     },
     "error": {
       "auth_failed": "Authentication failed with the provided credentials.",
-      "no_data": "No contracts were found for this account.",
       "no_contract_selected": "Please select at least one contract.",
       "mfa_failed": "The verification code is incorrect or has expired.",
-      "mfa_invalid_code": "Please enter the verification code.",
       "mfa_resend_failed": "Failed to resend the verification code. Please try again.",
-      "license_key_empty": "Please enter a license key.",
-      "license_key_invalid": "Invalid license key. Check the format and try again.",
-      "license_already_used": "This license key has already been used on another installation.",
-      "license_key_expired": "This license key has expired.",
-      "license_fingerprint_mismatch": "This license key is bound to a different installation.",
-      "license_network_error": "Cannot connect to the license server. Check your internet connection.",
-      "license_server_error": "License server error. Please try again later.",
-      "already_configured": "This account is already configured in another entry."
+      "already_configured": "This account is already configured in another entry.",
+      "cannot_connect": "E·ON is not responding or refused the request. Try again later; see the log for details."
     }
   }
 }

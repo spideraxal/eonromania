@@ -1,11 +1,8 @@
 """Constante pentru integrarea E·ON România."""
 
-from typing import Final
-
 from homeassistant.const import Platform
 
 DOMAIN = "eonromania"
-DOMAIN_TOKEN_STORE = f"{DOMAIN}_token_store"  # Cheie în hass.data pentru token-uri MFA
 
 # ──────────────────────────────────────────────
 # Versiuni API (configurabile)
@@ -19,6 +16,8 @@ API_VERSION_METERREADINGS = "v1"
 # Configurare implicită
 # ──────────────────────────────────────────────
 DEFAULT_UPDATE_INTERVAL = 21600  # Interval de actualizare în secunde (6 ore)
+MIN_UPDATE_INTERVAL = 21600
+RETRY_INTERVAL = 1800  # După o actualizare eșuată reîncercăm mai repede (30 min)
 
 # ──────────────────────────────────────────────
 # Autentificare
@@ -128,10 +127,3 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON]
 # ──────────────────────────────────────────────
 ATTRIBUTION = "Date furnizate de E·ON România"
 
-# ──────────────────────────────────────────────
-# Licențiere
-# ──────────────────────────────────────────────
-CONF_LICENSE_KEY = "license_key"
-LICENSE_DATA_KEY = "eonromania_license_manager"
-
-LICENSE_PURCHASE_URL: Final = "https://hubinteligent.org/donate?ref=eonromania"

@@ -15,21 +15,6 @@ from homeassistant.util import dt as dt_util
 # Mapping-uri luni și tipuri citire
 # ══════════════════════════════════════════════
 
-MONTHS_EN_RO: dict[str, str] = {
-    "January": "ianuarie",
-    "February": "februarie",
-    "March": "martie",
-    "April": "aprilie",
-    "May": "mai",
-    "June": "iunie",
-    "July": "iulie",
-    "August": "august",
-    "September": "septembrie",
-    "October": "octombrie",
-    "November": "noiembrie",
-    "December": "decembrie",
-}
-
 MONTHS_NUM_RO: dict[int, str] = {
     1: "ianuarie",
     2: "februarie",
@@ -218,8 +203,7 @@ def format_invoice_due_message(display_value: float, raw_date: str, date_format:
     Ridică ValueError dacă data nu poate fi parsată.
     """
     parsed_date = datetime.strptime(raw_date, date_format)
-    month_name_en = parsed_date.strftime("%B")
-    month_name_ro = MONTHS_EN_RO.get(month_name_en, "necunoscut")
+    month_name_ro = MONTHS_NUM_RO[parsed_date.month]
     days_until_due = (parsed_date.date() - dt_util.now().date()).days
 
     if days_until_due < 0:
@@ -445,14 +429,12 @@ UTILITY_BUTTON_CONFIG: dict[str, dict[str, str]] = {
         "label": "Trimite index gaz",
         "icon": "mdi:fire",
         "input_number": "input_number.gas_meter_reading",
-        "translation_key": "trimite_index_gaz",
     },
     "01": {
         "suffix": "trimite_index_energie_electrica",
         "label": "Trimite index energie electrică",
         "icon": "mdi:flash",
         "input_number": "input_number.energy_meter_reading",
-        "translation_key": "trimite_index_energie_electrica",
     },
 }
 
@@ -473,18 +455,6 @@ def detect_utility_type_individual(coordinator_data: dict | None) -> str:
         return "02"
     um = coordinator_data.get("um", "m3")
     return UNIT_TO_UTILITY.get(um.lower(), "02")
-
-
-def get_subcontract_utility_type(
-    subcontracts_list: list[dict] | None, sc_code: str
-) -> str | None:
-    """Extrage utility_type pentru un subcontract din lista de subcontracte."""
-    if not subcontracts_list or not isinstance(subcontracts_list, list):
-        return None
-    for s in subcontracts_list:
-        if isinstance(s, dict) and s.get("accountContract") == sc_code:
-            return s.get("utilityType")
-    return None
 
 
 def get_meter_data(coordinator_data: dict | None, account_contract: str, is_subcontract: bool = False) -> dict | None:
@@ -508,19 +478,39 @@ def get_meter_data(coordinator_data: dict | None, account_contract: str, is_subc
     return coordinator_data.get("meter_index")
 
 
-def extract_ablbelnr(meter_data: dict | None) -> str | None:
-    """Extrage ablbelnr (ID intern contor) din datele meter_index.
-
-    Parcurge devices → indexes și returnează primul ablbelnr găsit.
-    """
-    if not meter_data or not isinstance(meter_data, dict):
-        return None
-    devices = meter_data.get("indexDetails", {}).get("devices", [])
+def find_register(meter_data: dict | None) -> dict | None:
+    """Primul registru al contorului pentru care E·ON acceptă un index (are ablbelnr)."""
+    devices = ((meter_data or {}).get("indexDetails") or {}).get("devices") or []
     for device in devices:
-        indexes = device.get("indexes", [])
-        if indexes:
-            ablbelnr = indexes[0].get("ablbelnr")
-            if ablbelnr:
-                return ablbelnr
+        index = (device.get("indexes") or [{}])[0]
+        if index.get("ablbelnr"):
+            return index
     return None
 
+
+def invoice_amount(invoice: dict) -> float:
+    """Cât mai este de plată dintr-o factură (soldul rămas, altfel valoarea emisă)."""
+    amount = invoice.get("balanceValue")
+    if amount is None:
+        amount = invoice.get("issuedValue")
+    return float(amount or 0)
+
+
+def find_device(meter_data: dict | None, device_number: str | None) -> dict | None:
+    """Contorul cu numărul dat; fără număr, primul contor."""
+    devices = ((meter_data or {}).get("indexDetails") or {}).get("devices") or []
+    for device in devices:
+        if device_number is None or device.get("deviceNumber") == device_number:
+            return device
+    return None
+
+
+def meter_value(device: dict | None) -> int | None:
+    """Indexul trimis în perioada curentă, altfel ultimul index validat."""
+    indexes = (device or {}).get("indexes") or []
+    if not indexes:
+        return None
+    for key in ("currentValue", "oldValue"):
+        if indexes[0].get(key) is not None:
+            return int(float(indexes[0][key]))
+    return None

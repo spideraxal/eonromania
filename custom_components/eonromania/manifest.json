@@ -2,12 +2,14 @@
   "domain": "eonromania",
   "name": "E·ON România",
   "codeowners": [
-    "@cnecrea"
+    "@spideraxal"
   ],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/cnecrea/eonromania",
+  "documentation": "https://github.com/spideraxal/eonromania",
+  "integration_type": "service",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/cnecrea/eonromania/issues",
-  "version": "4.1.4"
+  "issue_tracker": "https://github.com/spideraxal/eonromania/issues",
+  "requirements": [],
+  "version": "5.0.0"
 }
