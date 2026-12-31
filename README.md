@@ -28,7 +28,7 @@ Domeniul și ID-urile entităților sunt cele din 4.1.4. În HACS, șterge depoz
 
 ## Entități
 
-`{cod}` este codul de încasare, iar `{an}` cel mai recent an cu date.
+`{cod}` este codul de încasare. Arhivele există pentru ultimii doi ani (`{an}`) cu date la E·ON.
 
 | Entitate | Valoare |
 | --- | --- |

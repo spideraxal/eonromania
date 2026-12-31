@@ -398,6 +398,35 @@ async def test_archives_follow_new_data_and_new_year(hass, eon, freezer):
     assert state(hass, "arhiva_consum_gaz_2027") == "9"
 
 
+async def test_archives_keep_the_previous_year(hass, eon):
+    """Anul trecut rămâne disponibil și după o repornire; anii mai vechi nu."""
+    eon.payments = [
+        [{"paymentDate": f"{year}-02-10T00:00:00", "value": 80}] for year in (2027, 2026, 2025, 2024)
+    ]
+    eon.graphic["consumption"] += [
+        {"year": year, "month": 1, "consumptionValue": 9, "consumptionValueDayValue": 1}
+        for year in (2025, 2024)
+    ]
+    original = eon.answer
+
+    def answer(path, query, body):
+        status, data = original(path, query, body)
+        if path.endswith("/history"):
+            data["history"] += [{**data["history"][0], "year": year} for year in (2025, 2024)]
+        return status, data
+
+    eon.answer = answer
+    await setup(hass)
+    assert state(hass, "arhiva_plati_2027") == "1"
+    assert state(hass, "arhiva_plati_2026") == "1"
+    assert state(hass, "arhiva_plati_2025") is None
+    assert state(hass, "arhiva_consum_gaz_2026") == "50"
+    assert state(hass, "arhiva_consum_gaz_2025") == "9"
+    assert state(hass, "arhiva_consum_gaz_2024") is None
+    assert state(hass, "arhiva_index_gaz_2025") == "2"
+    assert state(hass, "arhiva_index_gaz_2024") is None
+
+
 async def test_prosumer_sensors_appear_later(hass, eon, freezer):
     await setup(hass)
     eon.prosum_balance = {"balance": -40}

@@ -24,7 +24,8 @@ from .const import DOMAIN, RETRY_INTERVAL
 _LOGGER = logging.getLogger(__name__)
 
 HEAVY_REFRESH_EVERY = 4
-MAX_PAGINATED_PAGES = 3
+# Destule pagini pentru doi ani de plăți
+MAX_PAGINATED_PAGES = 10
 
 type Calls = dict[str, Callable[[], Awaitable[Any]]]
 

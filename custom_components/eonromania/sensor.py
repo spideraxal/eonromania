@@ -1,6 +1,6 @@
 """Platforma Sensor pentru E·ON România."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any
 
@@ -120,6 +120,12 @@ def _history_years(data: dict[str, Any]) -> list[dict]:
     return (history.get("history") or []) if isinstance(history, dict) else []
 
 
+def _recent_years(years: Iterable[int]) -> list[int]:
+    """Cel mai recent an cu date și anul dinaintea lui, dacă are și el date."""
+    found = set(years)
+    return [year for year in sorted(found) if year >= max(found) - 1]
+
+
 def _build_sensors(
     coordinator: EonRomaniaCoordinator, entry: EonConfigEntry
 ) -> list[SensorEntity]:
@@ -141,8 +147,8 @@ def _build_sensors(
         sensors.append(InvoiceBalanceProsumSensor(coordinator, entry))
     if coordinator.has_rescheduling:
         sensors.append(ReschedulingPlansSensor(coordinator, entry))
-    if years := [d.year for p in data.get("payments") or [] if (d := _payment_date(p))]:
-        sensors.append(ArhivaPlatiSensor(coordinator, entry, max(years)))
+    payment_years = [d.year for p in data.get("payments") or [] if (d := _payment_date(p))]
+    sensors += [ArhivaPlatiSensor(coordinator, entry, y) for y in _recent_years(payment_years)]
 
     if coordinator.is_collective:
         utilities = {
@@ -154,10 +160,12 @@ def _build_sensors(
 
     if isinstance(data.get("meter_index"), dict):
         sensors += _meter_sensors(coordinator, entry, data["meter_index"])
-    if years := [y["year"] for y in _history_years(data) if y.get("year")]:
-        sensors.append(ArhivaSensor(coordinator, entry, max(years)))
-    if years := list(_consumption_by_year(data)):
-        sensors.append(ArhivaComparareConsumAnualGraficSensor(coordinator, entry, max(years)))
+    index_years = [y["year"] for y in _history_years(data) if y.get("year")]
+    sensors += [ArhivaSensor(coordinator, entry, y) for y in _recent_years(index_years)]
+    sensors += [
+        ArhivaComparareConsumAnualGraficSensor(coordinator, entry, y)
+        for y in _recent_years(_consumption_by_year(data))
+    ]
     return sensors
 
 
